@@ -1,0 +1,8 @@
+streamlit>=1.37
+openai>=1.40
+anthropic>=0.40
+gspread>=6.0
+pandas
+numpy
+scipy
+matplotlib

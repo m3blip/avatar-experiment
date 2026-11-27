@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #panel {
+    position: relative; border-radius: 14px; overflow: hidden;
+    background: #cfe6f7; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+  }
+  #stage { width: 78%; max-width: 380px; aspect-ratio: 1; border-radius: 50%; overflow: hidden;
+           outline: 4px solid transparent; outline-offset: 5px; transition: outline-color .25s; }
+  #stage.talking { outline-color: #2a78d6; }
+  canvas { width: 100%; height: 100%; display: block; }
+  #charStage { width: 92%; max-width: 440px; aspect-ratio: 1; }
+  #bars { display: flex; gap: 5px; height: 26px; align-items: flex-end; }
+  #bars span { width: 5px; height: 5px; border-radius: 3px; background: #1d5fa8; transition: height .09s; }
+  #label { font-size: 14px; color: #17426f; }
+  #overlay { position: absolute; inset: 0; background: rgba(23, 66, 111, .55);
+             display: flex; align-items: center; justify-content: center; }
+  #start { font-size: 16px; padding: 12px 22px; border-radius: 10px; border: none;
+           background: #fff; color: #17426f; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <div id="stage"><canvas id="cv" width="512" height="512"></canvas></div>
+  <div id="charStage"></div>
+  <div id="bars"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+  <div id="label">Alex, AI travel assistant</div>
+  <div id="overlay"><button id="start">Start conversation</button></div>
+</div>
+
+<script src="character.js"></script>
+<script>
+/* Talking-avatar component for the avatar experiment.
+ *
+ * Streamlit sends "render" messages with args:
+ *   mode        "avatar" (animated photo) or "none" (empty panel, as in Kim & Im's no-appearance condition)
+ *   image       data URL of the avatar photo (512x512)
+ *   landmarks   {leftEye:{x,y,w,h}, rightEye:{...}, mouth:{x,y,w}, chinY} in 512-px image coordinates
+ *   speak_id    increases each time there is a new assistant message to speak
+ *   speak_text  text of that message
+ *   voice_on    true = read replies aloud; false = animate the mouth silently
+ *   voices      preferred voice names, first available wins
+ *   height      frame height in px
+ *   debug       true = draw landmark boxes (to check them after changing the photo)
+ * It sends back {ready: true} once the participant clicks "Start conversation"
+ * (browsers only allow speech after a click inside this frame).
+ */
+
+// ---------- minimal Streamlit component protocol (no build step needed) ----------
+function toStreamlit(type, data) {
+  window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+}
+window.addEventListener("message", function (e) {
+  if (e.data && e.data.type === "streamlit:render") onRender(e.data.args);
+});
+
+// ---------- state ----------
+var args = null;
+var img = null, imgSrc = null;
+var skin = { left: "#b98a6c", right: "#b98a6c" };   // eyelid colors, sampled from the photo
+var ready = false, lastSpoken = 0, pending = null;
+var talking = false, mouthOpen = 0, mouthTarget = 0, wordPulse = 0;
+var blinkStart = -1, nextBlink = 1500;
+var chosenVoice = null;
+
+var cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+var stage = document.getElementById("stage"), panel = document.getElementById("panel");
+var charStage = document.getElementById("charStage"), charMounted = false;
+var bars = Array.prototype.slice.call(document.querySelectorAll("#bars span"));
+var label = document.getElementById("label");
+
+// Offscreen canvas used to move the lower lip and jaw down
+var off = document.createElement("canvas"); off.width = 512; off.height = 512;
+var octx = off.getContext("2d");
+
+function onRender(a) {
+  args = a;
+  panel.style.height = (a.height || 460) + "px";
+  var style = a.style || "photo";
+  stage.style.display = a.mode === "avatar" && style === "photo" ? "block" : "none";
+  charStage.style.display = a.mode === "avatar" && style === "character" ? "block" : "none";
+  if (a.mode === "avatar" && style === "photo" && a.image && a.image !== imgSrc) loadImage(a.image);
+  if (a.mode === "avatar" && style === "character" && !charMounted && window.Character) {
+    window.Character.mount(charStage, a.colors || {}); charMounted = true;
+  }
+  toStreamlit("streamlit:setFrameHeight", { height: (a.height || 460) });
+  if (a.speak_id > lastSpoken) {
+    lastSpoken = a.speak_id;
+    if (ready) say(a.speak_text); else pending = a.speak_text;
+  }
+}
+
+function loadImage(src) {
+  imgSrc = src;
+  var im = new Image();
+  im.onload = function () { img = im; sampleSkin(); };
+  im.src = src;
+}
+
+// Eyelid color: average of a small patch just above each eye
+function sampleSkin() {
+  var L = args.landmarks;
+  var t = document.createElement("canvas"); t.width = 512; t.height = 512;
+  var tc = t.getContext("2d"); tc.drawImage(img, 0, 0, 512, 512);
+  function avg(e) {
+    var d = tc.getImageData(Math.round(e.x - e.w * 0.2), Math.round(e.y - e.h * 1.15), Math.round(e.w * 0.4), 6).data;
+    var r = 0, g = 0, b = 0, n = d.length / 4;
+    for (var i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+    return "rgb(" + Math.round(r / n * 0.93) + "," + Math.round(g / n * 0.9) + "," + Math.round(b / n * 0.9) + ")";
+  }
+  try { skin.left = avg(L.leftEye); skin.right = avg(L.rightEye); } catch (e) {}
+}
+
+// ---------- voice ----------
+function pickVoice() {
+  if (!("speechSynthesis" in window)) return null;
+  var vs = speechSynthesis.getVoices();
+  var prefs = (args && args.voices) || [];
+  for (var i = 0; i < prefs.length; i++) {
+    for (var j = 0; j < vs.length; j++) if (vs[j].name.indexOf(prefs[i]) === 0) return vs[j];
+  }
+  for (var k = 0; k < vs.length; k++) if (/^en(-|_)US/i.test(vs[k].lang)) return vs[k];
+  return vs[0] || null;
+}
+if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = function () { chosenVoice = pickVoice(); };
+
+function setTalking(on) {
+  talking = on;
+  stage.classList.toggle("talking", on);
+  label.textContent = on ? "Alex is speaking…" : "Alex, AI travel assistant";
+}
+
+function say(text) {
+  if (!text) return;
+  var useVoice = args.voice_on && "speechSynthesis" in window;
+  if (!useVoice) {                       // silent fallback: move the mouth for a realistic duration
+    setTalking(true);
+    setTimeout(function () { setTalking(false); }, Math.min(15000, 400 + text.length * 62));
+    return;
+  }
+  try { speechSynthesis.cancel(); } catch (e) {}
+  var u = new SpeechSynthesisUtterance(text);
+  chosenVoice = chosenVoice || pickVoice();
+  if (chosenVoice) u.voice = chosenVoice;
+  u.rate = 1.0; u.pitch = 1.0;
+  u.onstart = function () { setTalking(true); };
+  u.onboundary = function () { wordPulse = 1; };            // little jaw kick on each word
+  u.onend = u.onerror = function () { setTalking(false); };
+  speechSynthesis.speak(u);
+  // safety net: some browsers never fire onend
+  setTimeout(function () { if (talking) setTalking(false); }, 2000 + text.length * 90);
+}
+
+document.getElementById("start").onclick = function () {
+  ready = true;
+  document.getElementById("overlay").style.display = "none";
+  if ("speechSynthesis" in window) {                        // unlock speech with this click
+    try { var u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); } catch (e) {}
+  }
+  toStreamlit("streamlit:setComponentValue", { value: { ready: true }, dataType: "json" });
+  if (pending) { var p = pending; pending = null; setTimeout(function () { say(p); }, 250); }
+};
+window.addEventListener("pagehide", function () { try { speechSynthesis.cancel(); } catch (e) {} });
+
+// ---------- drawing ----------
+// Offscreen canvases for soft-edged eyelids
+var lidC = document.createElement("canvas"); lidC.width = 512; lidC.height = 512;
+var lctx = lidC.getContext("2d");
+
+function drawEyelid(e, color, closure) {
+  if (closure <= 0.02) return;
+  var rx = e.w * 0.56, ry = e.h * 0.62;
+  var top = e.y - ry, lidH = closure * ry * 2.1;
+  lctx.clearRect(0, 0, 512, 512);
+  lctx.globalCompositeOperation = "source-over";
+  // the eyelid uses the participant's own skin texture: a thin strip just above
+  // the eye, stretched down over it as the eye closes
+  lctx.drawImage(img, e.x - rx, top - 9, rx * 2, 6, e.x - rx, top, rx * 2, lidH);
+  lctx.fillStyle = color; lctx.globalAlpha = 0.25;          // even out the tone a little
+  lctx.fillRect(e.x - rx, top, rx * 2, lidH);
+  lctx.globalAlpha = 1;
+  // lash line at the lid edge
+  var g = lctx.createLinearGradient(0, top + lidH - 5, 0, top + lidH + 1);
+  g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(1, "rgba(35,20,15,0.8)");
+  lctx.fillStyle = g; lctx.fillRect(e.x - rx, top + lidH - 5, rx * 2, 6);
+  // keep it inside a soft, eye-shaped area
+  lctx.globalCompositeOperation = "destination-in";
+  lctx.filter = "blur(2.5px)";
+  lctx.beginPath(); lctx.ellipse(e.x, e.y, rx, ry * 1.05, 0, 0, Math.PI * 2);
+  lctx.fillStyle = "#000"; lctx.fill();
+  lctx.filter = "none";
+  lctx.globalCompositeOperation = "source-over";
+  ctx.drawImage(lidC, 0, 0);
+}
+
+function drawMouth(m, chinY, o) {
+  if (o <= 0.02) return;
+  var shift = o * 12;                                     // how far the jaw drops, px
+  var w = m.w, x0 = m.x - w * 0.62, x1 = m.x + w * 0.62;
+  var y0 = m.y, h = chinY - m.y + 26;
+
+  // mouth interior (dark) and a hint of upper teeth
+  ctx.save();
+  ctx.beginPath(); ctx.ellipse(m.x, m.y + shift * 0.5, w * 0.28, shift * 0.55 + 1, 0, 0, Math.PI * 2);
+  ctx.filter = "blur(1.2px)"; ctx.fillStyle = "rgb(74,30,32)"; ctx.fill(); ctx.filter = "none";
+  ctx.restore();
+
+  // lower lip + chin moved down, with soft left/right/bottom edges
+  octx.clearRect(0, 0, 512, 512);
+  octx.globalCompositeOperation = "source-over";
+  octx.drawImage(img, x0, y0, x1 - x0, h, x0, y0 + shift, x1 - x0, h);
+  octx.globalCompositeOperation = "destination-in";
+  var gx = octx.createLinearGradient(x0, 0, x1, 0);
+  gx.addColorStop(0, "rgba(0,0,0,0)"); gx.addColorStop(0.4, "rgba(0,0,0,1)");
+  gx.addColorStop(0.6, "rgba(0,0,0,1)"); gx.addColorStop(1, "rgba(0,0,0,0)");
+  octx.fillStyle = gx; octx.fillRect(x0, y0, x1 - x0, h + shift);
+  var gy = octx.createLinearGradient(0, y0, 0, y0 + shift + h);
+  gy.addColorStop(0, "rgba(0,0,0,1)"); gy.addColorStop(0.65, "rgba(0,0,0,1)"); gy.addColorStop(1, "rgba(0,0,0,0)");
+  octx.fillStyle = gy; octx.fillRect(x0, y0, x1 - x0, h + shift);
+  octx.globalCompositeOperation = "source-over";
+  ctx.drawImage(off, 0, 0);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  setTimeout(function () { wordPulse *= 0.85; }, 0);
+  if (!args) return;
+  var t = now / 1000;
+
+  // mouth target: lively when talking, closed otherwise
+  // some browsers give no word events (or voice is off): add our own word rhythm
+  if (talking && Math.random() < 0.07) wordPulse = 1;
+  if (talking) {
+    mouthTarget = 0.25 + 0.55 * Math.abs(Math.sin(t * 10.5)) * (0.6 + 0.4 * Math.sin(t * 3.1)) + 0.35 * wordPulse;
+  } else mouthTarget = 0;
+  mouthOpen += (Math.min(1, mouthTarget) - mouthOpen) * 0.35;
+
+  // sound bars (shown in both conditions)
+  for (var i = 0; i < bars.length; i++) {
+    bars[i].style.height = talking ? (5 + Math.random() * 20) + "px" : "5px";
+  }
+
+  if (args.mode !== "avatar") return;
+
+  // blinking: every ~2.5–6 s, sometimes a double blink
+  var ms = now;
+  if (blinkStart < 0 && ms > nextBlink) blinkStart = ms;
+  var closure = 0;
+  if (blinkStart >= 0) {
+    var p = (ms - blinkStart) / 170;
+    if (p >= 1) { blinkStart = -1; nextBlink = ms + (Math.random() < 0.15 ? 220 : 2500 + Math.random() * 3500); }
+    else closure = Math.sin(Math.PI * p);
+  }
+
+  if ((args.style || "photo") === "character") {
+    if (charMounted) window.Character.update({ t: t, talking: talking, mouthTarget: Math.min(1, mouthTarget),
+                                              closure: closure, wordPulse: wordPulse });
+    return;
+  }
+  if (!img) return;
+
+  // idle motion: breathing, slight sway, small nods while talking
+  var breathe = 1 + 0.008 * Math.sin(t * 2 * Math.PI / 4.2);
+  var sway = (0.6 * Math.sin(t * 2 * Math.PI / 7.3) + (talking ? 0.7 * Math.sin(t * 5.2) : 0)) * Math.PI / 180;
+  var nod = talking ? 2.0 * Math.sin(t * 4.1) : 0.8 * Math.sin(t * 2 * Math.PI / 5.1);
+
+  ctx.clearRect(0, 0, 512, 512);
+  ctx.save();
+  ctx.translate(256, 300 + nod);
+  ctx.rotate(sway);
+  ctx.scale(breathe * 1.04, breathe * 1.04);          // slight zoom hides edges while moving
+  ctx.translate(-256, -300);
+  ctx.drawImage(img, 0, 0, 512, 512);
+  var L = args.landmarks;
+  drawMouth(L.mouth, L.chinY, mouthOpen);
+  drawEyelid(L.leftEye, skin.left, closure);
+  drawEyelid(L.rightEye, skin.right, closure);
+  if (args.debug) {
+    ctx.strokeStyle = "lime"; ctx.lineWidth = 2;
+    [L.leftEye, L.rightEye].forEach(function (e) { ctx.strokeRect(e.x - e.w / 2, e.y - e.h / 2, e.w, e.h); });
+    ctx.beginPath(); ctx.moveTo(L.mouth.x - L.mouth.w / 2, L.mouth.y); ctx.lineTo(L.mouth.x + L.mouth.w / 2, L.mouth.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(L.mouth.x - 40, L.chinY); ctx.lineTo(L.mouth.x + 40, L.chinY); ctx.stroke();
+  }
+  ctx.restore();
+}
+requestAnimationFrame(frame);
+
+// Hooks used by the standalone demo / tests
+window.__avatar = {
+  render: onRender,
+  start: function () { document.getElementById("start").click(); },
+  say: function (t) { say(t); },
+  setTalking: setTalking,
+  forceBlink: function () { blinkStart = performance.now(); },
+};
+if (window.DEMO_ARGS) onRender(window.DEMO_ARGS);
+else toStreamlit("streamlit:componentReady", { apiVersion: 1 });
+</script>
+</body>
+</html>

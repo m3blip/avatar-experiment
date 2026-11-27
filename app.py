@@ -122,7 +122,7 @@ then answer a short questionnaire. The whole study takes about **10 minutes**.
 - Participation is voluntary and you may stop at any time by closing this page.
 - Please **don't refresh the page** during the study — your progress would be lost.
 
-Questions? Contact the researchers: hh867@cornell.edu, mm3635@cornell.edu
+Questions? Contact the researchers: mm3635@cornell.edu, hh867@cornell.edu
 """)
     agree = st.checkbox("I am 18 or older, I have read the information above, and I agree to take part.")
     if st.button("Continue", type="primary", disabled=not agree):
